@@ -17,14 +17,14 @@ import { S } from "../state/shared.js";
 import { symHTML } from "../features/rarity.js";
 
 let stream = null, timer = null, busy = false, paused = false, added = 0, itimer = null;
-let fitTimer = null;
+let fitTimer = null, drawId = 0;
 const ocrSets = new Map();   // extensions the text reader has seen (code read on the card) → when
 const DEBUG = (() => { try { return localStorage.getItem("pc-scandebug") === "1"; } catch { return false; } })();
 
 /* called by the router on every page change */
 export function stopScanner() {
   clearTimeout(timer); timer = null; clearTimeout(itimer); itimer = null; paused = true;
-  clearInterval(fitTimer); fitTimer = null;
+  clearInterval(fitTimer); fitTimer = null; cancelAnimationFrame(drawId); drawId = 0;
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
 }
 
@@ -65,6 +65,7 @@ export async function renderScan() {
     <div class="scanhead"><h1>Scanner une carte</h1><p class="note">Place la carte dans le cadre : l'app la reconnaît à son image, ou à son code et son numéro (par ex. « DLR 084/103 »). L'extension est trouvée toute seule.</p></div>
     <div class="scanbox" id="scanbox">
       <video id="scanvid" playsinline muted autoplay></video>
+      <canvas id="scancan"></canvas>
       <div class="scanframe" id="scanframe"><span class="zone"></span></div>
       <div class="scanstate" id="scanstate">Démarrage de la caméra…</div>
       <button class="iconbtn torch" id="scantorch" hidden aria-label="Lampe">${BOLT}</button>
@@ -90,18 +91,26 @@ export async function renderScan() {
   }
   if (!location.hash.startsWith("#/scan")) { stopScanner(); return; }   // left the page meanwhile
   const video = $("#scanvid"); video.srcObject = stream; await video.play().catch(() => {});
-  /* the picture's size changes when the phone switches lens by itself (macro, very close to the card) or comes
-     back to the app: Safari then sometimes draws the video small in the middle. Put it back to fill the frame. */
-  const refit = () => {
-    const v = $("#scanvid"); if (!v) return;
-    const b = v.parentElement.getBoundingClientRect(), r = v.getBoundingClientRect();
-    if (Math.abs(r.width - b.width) > 2 || Math.abs(r.height - b.height) > 2 || v.paused) {
-      v.style.display = "none"; void v.offsetHeight; v.style.display = "";
-      v.play().catch(() => {});
+  /* The camera picture is drawn by the app on a canvas that always fills the frame. Safari's own <video> drawing
+     goes small for a moment when the iPhone switches lens by itself (macro, very close to the card); the video
+     element stays there, invisible, only as the source of the pictures. */
+  const can = $("#scancan"), g = can.getContext("2d", { alpha: false });
+  const draw = () => {
+    const v = $("#scanvid");
+    if (!v || !stream) { drawId = 0; return; }
+    const W = can.clientWidth, H = can.clientHeight, dpr = Math.min(devicePixelRatio || 1, 2);
+    const cw = Math.round(W * dpr), ch = Math.round(H * dpr);
+    if (cw && ch && (can.width !== cw || can.height !== ch)) { can.width = cw; can.height = ch; }
+    const vw = v.videoWidth, vh = v.videoHeight;
+    if (vw && vh && cw && ch && v.readyState >= 2) {
+      const k = Math.max(cw / vw, ch / vh), dw = vw * k, dh = vh * k;   // like object-fit: cover
+      g.drawImage(v, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
     }
+    drawId = requestAnimationFrame(draw);
   };
-  video.addEventListener("resize", () => requestAnimationFrame(refit));
-  clearInterval(fitTimer); fitTimer = setInterval(refit, 800);
+  cancelAnimationFrame(drawId); drawId = requestAnimationFrame(draw);
+  // back in the app, or the camera paused by the phone: play again
+  clearInterval(fitTimer); fitTimer = setInterval(() => { const v = $("#scanvid"); if (v?.paused && stream) v.play().catch(() => {}); }, 800);
   const track = stream.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
   if (caps.focusMode?.includes("continuous")) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
   if (caps.torch) { const b = $("#scantorch"); b.hidden = false; let on = false; b.onclick = () => { on = !on; track.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); b.classList.toggle("on", on); }; }

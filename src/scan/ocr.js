@@ -21,7 +21,8 @@ export const getReader = () => getReaders().then(r => r[0]);
 
 /* where the card sits in the camera image: the on-screen frame, mapped from the displayed video to its real pixels */
 export function frameInVideo(video, frameEl) {
-  const vr = video.getBoundingClientRect(), fr = frameEl.getBoundingClientRect();
+  // the picture fills the scan box (drawn with "cover"): measure the box, not the video element
+  const vr = (video.parentElement || video).getBoundingClientRect(), fr = frameEl.getBoundingClientRect();
   const vw = video.videoWidth, vh = video.videoHeight;
   const scale = Math.max(vr.width / vw, vr.height / vh);   // the video is shown with object-fit: cover
   const ox = (vr.width - vw * scale) / 2, oy = (vr.height - vh * scale) / 2;
