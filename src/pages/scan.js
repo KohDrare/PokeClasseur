@@ -17,12 +17,14 @@ import { S } from "../state/shared.js";
 import { symHTML } from "../features/rarity.js";
 
 let stream = null, timer = null, busy = false, paused = false, added = 0, itimer = null;
+let fitTimer = null;
 const ocrSets = new Map();   // extensions the text reader has seen (code read on the card) → when
 const DEBUG = (() => { try { return localStorage.getItem("pc-scandebug") === "1"; } catch { return false; } })();
 
 /* called by the router on every page change */
 export function stopScanner() {
   clearTimeout(timer); timer = null; clearTimeout(itimer); itimer = null; paused = true;
+  clearInterval(fitTimer); fitTimer = null;
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
 }
 
@@ -88,6 +90,18 @@ export async function renderScan() {
   }
   if (!location.hash.startsWith("#/scan")) { stopScanner(); return; }   // left the page meanwhile
   const video = $("#scanvid"); video.srcObject = stream; await video.play().catch(() => {});
+  /* the picture's size changes when the phone switches lens by itself (macro, very close to the card) or comes
+     back to the app: Safari then sometimes draws the video small in the middle. Put it back to fill the frame. */
+  const refit = () => {
+    const v = $("#scanvid"); if (!v) return;
+    const b = v.parentElement.getBoundingClientRect(), r = v.getBoundingClientRect();
+    if (Math.abs(r.width - b.width) > 2 || Math.abs(r.height - b.height) > 2 || v.paused) {
+      v.style.display = "none"; void v.offsetHeight; v.style.display = "";
+      v.play().catch(() => {});
+    }
+  };
+  video.addEventListener("resize", () => requestAnimationFrame(refit));
+  clearInterval(fitTimer); fitTimer = setInterval(refit, 800);
   const track = stream.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
   if (caps.focusMode?.includes("continuous")) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
   if (caps.torch) { const b = $("#scantorch"); b.hidden = false; let on = false; b.onclick = () => { on = !on; track.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); b.classList.toggle("on", on); }; }
