@@ -65,7 +65,7 @@ export async function renderScan() {
     <div class="scanhead"><h1>Scanner une carte</h1><p class="note">Place la carte dans le cadre : l'app la reconnaît à son image, ou à son code et son numéro (par ex. « DLR 084/103 »). L'extension est trouvée toute seule.</p></div>
     <div class="scanbox" id="scanbox">
       <video id="scanvid" playsinline muted autoplay></video>
-      <canvas id="scancan"></canvas>
+      <canvas id="scancan" hidden></canvas>
       <div class="scanframe" id="scanframe"><span class="zone"></span></div>
       <div class="scanstate" id="scanstate">Démarrage de la caméra…</div>
       <button class="iconbtn torch" id="scantorch" hidden aria-label="Lampe">${BOLT}</button>
@@ -91,15 +91,15 @@ export async function renderScan() {
   }
   if (!location.hash.startsWith("#/scan")) { stopScanner(); return; }   // left the page meanwhile
   const video = $("#scanvid"); video.srcObject = stream; await video.play().catch(() => {});
-  /* The camera picture is drawn by the app on a canvas that always fills the frame. Safari's own <video> drawing
-     goes small for a moment when the iPhone switches lens by itself (macro, very close to the card); the video
-     element stays there, invisible, only as the source of the pictures. */
+  /* Safari draws the video itself (smooth). When the iPhone switches lens by itself (macro, very close to the card)
+     or the app comes back on screen, Safari draws it small for a moment: for about a second the app then covers it
+     with its own drawing of the camera picture (a canvas, filling the frame) while the video is put back in place. */
   const can = $("#scancan"), g = can.getContext("2d", { alpha: false });
+  let coverUntil = 0;
   const draw = () => {
     const v = $("#scanvid");
-    if (!v || !stream) { drawId = 0; return; }
-    const W = can.clientWidth, H = can.clientHeight, dpr = Math.min(devicePixelRatio || 1, 2);
-    const cw = Math.round(W * dpr), ch = Math.round(H * dpr);
+    if (!v || !stream || performance.now() > coverUntil) { can.hidden = true; drawId = 0; return; }
+    const dpr = Math.min(devicePixelRatio || 1, 2), cw = Math.round(can.clientWidth * dpr), ch = Math.round(can.clientHeight * dpr);
     if (cw && ch && (can.width !== cw || can.height !== ch)) { can.width = cw; can.height = ch; }
     const vw = v.videoWidth, vh = v.videoHeight;
     if (vw && vh && cw && ch && v.readyState >= 2) {
@@ -108,9 +108,17 @@ export async function renderScan() {
     }
     drawId = requestAnimationFrame(draw);
   };
-  cancelAnimationFrame(drawId); drawId = requestAnimationFrame(draw);
-  // back in the app, or the camera paused by the phone: play again
-  clearInterval(fitTimer); fitTimer = setInterval(() => { const v = $("#scanvid"); if (v?.paused && stream) v.play().catch(() => {}); }, 800);
+  const cover = () => {
+    const v = $("#scanvid"); if (!v || !stream) return;
+    coverUntil = performance.now() + 1000;
+    if (!drawId) { can.hidden = false; draw(); }
+    requestAnimationFrame(() => { v.style.display = "none"; void v.offsetHeight; v.style.display = ""; v.play().catch(() => {}); });
+  };
+  video.addEventListener("resize", cover);
+  const onVis = () => { if (document.visibilityState === "visible" && location.hash.startsWith("#/scan")) cover(); };
+  document.removeEventListener("visibilitychange", window.__pcScanVis || (() => {}));
+  window.__pcScanVis = onVis; document.addEventListener("visibilitychange", onVis);
+  clearInterval(fitTimer); fitTimer = setInterval(() => { const v = $("#scanvid"); if (v?.paused && stream) { cover(); } }, 800);
   const track = stream.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
   if (caps.focusMode?.includes("continuous")) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
   if (caps.torch) { const b = $("#scantorch"); b.hidden = false; let on = false; b.onclick = () => { on = !on; track.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); b.classList.toggle("on", on); }; }
