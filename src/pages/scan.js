@@ -17,14 +17,39 @@ import { S } from "../state/shared.js";
 import { symHTML } from "../features/rarity.js";
 
 let stream = null, timer = null, busy = false, paused = false, added = 0, itimer = null;
-let fitTimer = null, drawId = 0, watchId = 0;
+let fitTimer = null, drawId = 0, watchId = 0, diagId = null;
+/* mini diagnostic (button under the scanner): what the camera and the reading do, live */
+const DIAG = { frames: 0, ticks: 0, ev: {}, last: "", ocr: 0, pic: 0 };
+const diagOn = () => { try { return localStorage.getItem("pc-scandiag") === "1"; } catch { return false; } };
+function startDiag(track) {
+  clearInterval(diagId);
+  const box = $("#scandiagbox"); if (!box) return;
+  box.hidden = !diagOn();
+  let f0 = DIAG.frames, t0 = DIAG.ticks, at = performance.now();
+  diagId = setInterval(() => {
+    const b = $("#scandiagbox"), v = $("#scanvid");
+    if (!b || !v || !stream) { clearInterval(diagId); return; }
+    const now = performance.now(), dt = (now - at) / 1000, fps = Math.round((DIAG.frames - f0) / dt), dps = Math.round((DIAG.ticks - t0) / dt);
+    f0 = DIAG.frames; t0 = DIAG.ticks; at = now;
+    if (b.hidden) return;
+    const st = track.getSettings?.() || {}, r = v.getBoundingClientRect(), c = $("#scancan");
+    b.textContent = [
+      `caméra ${v.videoWidth}×${v.videoHeight} · réglage ${st.width || "?"}×${st.height || "?"} · ${Math.round(st.frameRate || 0)} i/s`,
+      `objectif ${(st.deviceId || "?").slice(0, 6)}${st.zoom ? " · zoom " + st.zoom : ""}${st.focusMode ? " · " + st.focusMode : ""}`,
+      `images ${fps}/s · écran ${dps}/s · dessin ${c?.width}×${c?.height}`,
+      `vidéo ${Math.round(r.width)}×${Math.round(r.height)} · ${v.paused ? "en pause" : "lecture"} · état ${v.readyState}`,
+      `lecture texte ${DIAG.ocr} ms · image ${DIAG.pic} ms`,
+      `événements ${Object.entries(DIAG.ev).map(([k, n]) => k + " " + n).join(", ") || "aucun"}${DIAG.last ? " (dernier : " + DIAG.last + ")" : ""}`
+    ].join("\n");
+  }, 500);
+}
 const ocrSets = new Map();   // extensions the text reader has seen (code read on the card) → when
 const DEBUG = (() => { try { return localStorage.getItem("pc-scandebug") === "1"; } catch { return false; } })();
 
 /* called by the router on every page change */
 export function stopScanner() {
   clearTimeout(timer); timer = null; clearTimeout(itimer); itimer = null; paused = true;
-  clearInterval(fitTimer); fitTimer = null; cancelAnimationFrame(drawId); drawId = 0; cancelAnimationFrame(watchId); watchId = 0;
+  clearInterval(fitTimer); fitTimer = null; cancelAnimationFrame(drawId); drawId = 0; cancelAnimationFrame(watchId); watchId = 0; clearInterval(diagId); diagId = null;
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
 }
 
@@ -65,7 +90,8 @@ export async function renderScan() {
     <div class="scanhead"><h1>Scanner une carte</h1><p class="note">Place la carte dans le cadre : l'app la reconnaît à son image, ou à son code et son numéro (par ex. « DLR 084/103 »). L'extension est trouvée toute seule.</p></div>
     <div class="scanbox" id="scanbox">
       <video id="scanvid" playsinline muted autoplay></video>
-      <canvas id="scancan" hidden></canvas>
+      <canvas id="scancan"></canvas>
+      <pre class="scandiag" id="scandiagbox" hidden></pre>
       <div class="scanframe" id="scanframe"><span class="zone"></span></div>
       <div class="scanstate" id="scanstate">Démarrage de la caméra…</div>
       <button class="iconbtn torch" id="scantorch" hidden aria-label="Lampe">${BOLT}</button>
@@ -76,8 +102,13 @@ export async function renderScan() {
     </div>
     <div class="scaninfo" id="scaninfo"></div>
     <div id="scanresult"></div>
-    <p class="note scanver">Version du ${new Date(__BUILD__).toLocaleString("fr-BE", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}</p>
+    <p class="note scanver">Version du ${new Date(__BUILD__).toLocaleString("fr-BE", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · <button class="linkbtn" id="scandiag">${diagOn() ? "Masquer le diagnostic" : "Diagnostic"}</button></p>
   </div>`;
+  $("#scandiag").onclick = e => {
+    const on = !diagOn(); try { localStorage.setItem("pc-scandiag", on ? "1" : "0"); } catch { /* private mode */ }
+    const b = $("#scandiagbox"); if (b) { b.hidden = !on; if (on) b.textContent = "Diagnostic : en attente de la caméra…"; }
+    e.currentTarget.textContent = on ? "Masquer le diagnostic" : "Diagnostic";
+  };
   $("#scanmanual").onsubmit = e => { e.preventDefault(); const t = $("#scanq").value.trim(); if (t) lookup(t, true); };
 
   import("../scan/ocr.js").then(m => m.getReaders()).catch(() => {});   // start the readers now, while the camera opens
@@ -91,54 +122,33 @@ export async function renderScan() {
   }
   if (!location.hash.startsWith("#/scan")) { stopScanner(); return; }   // left the page meanwhile
   const video = $("#scanvid"); video.srcObject = stream; await video.play().catch(() => {});
-  /* Safari draws the video itself (smooth). When the iPhone switches lens by itself (macro, very close to the card)
-     or the app comes back on screen, Safari draws it small for a moment: for about a second the app then covers it
-     with its own drawing of the camera picture (a canvas, filling the frame) while the video is put back in place. */
+  /* The camera picture is drawn by the app on a canvas that always fills the frame: Safari's own drawing of the
+     video goes small when the iPhone switches lens (it sizes the picture before turning it). The video element stays,
+     invisible, as the source. The heavy reading work runs in a worker, so this drawing stays smooth. */
   const can = $("#scancan"), g = can.getContext("2d", { alpha: false });
-  let coverUntil = 0;
+  let lastT = -1;
   const draw = () => {
     const v = $("#scanvid");
-    if (!v || !stream || performance.now() > coverUntil) { can.hidden = true; drawId = 0; return; }
+    if (!v || !stream) { drawId = 0; return; }
     const dpr = Math.min(devicePixelRatio || 1, 2), cw = Math.round(can.clientWidth * dpr), ch = Math.round(can.clientHeight * dpr);
     if (cw && ch && (can.width !== cw || can.height !== ch)) { can.width = cw; can.height = ch; }
     const vw = v.videoWidth, vh = v.videoHeight;
-    if (vw && vh && cw && ch && v.readyState >= 2) {
+    if (vw && vh && cw && ch && v.readyState >= 2 && v.currentTime !== lastT) {   // only when there is a new picture
+      lastT = v.currentTime; DIAG.frames++;
       const k = Math.max(cw / vw, ch / vh), dw = vw * k, dh = vh * k;   // like object-fit: cover
       g.drawImage(v, (cw - dw) / 2, (ch - dh) / 2, dw, dh);
     }
+    DIAG.ticks++;
     drawId = requestAnimationFrame(draw);
   };
-  let lastFix = 0;
-  const cover = () => {
-    const v = $("#scanvid"); if (!v || !stream) return;
-    const now = performance.now();
-    coverUntil = now + 600;                       // kept while the video still looks wrong (the watcher calls again)
-    if (!drawId) { can.hidden = false; draw(); }
-    if (now - lastFix > 1000) {                   // put Safari's video back in place, at most once a second
-      lastFix = now;
-      requestAnimationFrame(() => { v.style.display = "none"; void v.offsetHeight; v.style.display = ""; v.play().catch(() => {}); });
-    }
-  };
-  /* watched on every screen refresh: paused, frozen (no new picture), not filling the frame → covered at once */
-  let lastT = -1, lastMove = performance.now();
-  const watch = () => {
-    const v = $("#scanvid");
-    if (!v || !stream) { watchId = 0; return; }
-    const now = performance.now();
-    if (v.currentTime !== lastT) { lastT = v.currentTime; lastMove = now; }
-    const b = v.parentElement.getBoundingClientRect(), r = v.getBoundingClientRect();
-    if (v.paused || v.readyState < 2 || now - lastMove > 250 || Math.abs(r.width - b.width) > 2 || Math.abs(r.height - b.height) > 2) cover();
-    watchId = requestAnimationFrame(watch);
-  };
-  for (const ev of ["resize", "pause", "waiting", "stalled", "suspend", "emptied"]) video.addEventListener(ev, cover);
-  const onVis = () => { if (document.visibilityState === "visible" && location.hash.startsWith("#/scan")) { lastMove = performance.now(); cover(); } };
-  document.removeEventListener("visibilitychange", window.__pcScanVis || (() => {}));
-  window.__pcScanVis = onVis; document.addEventListener("visibilitychange", onVis);
-  cancelAnimationFrame(watchId); watchId = requestAnimationFrame(watch);
+  cancelAnimationFrame(drawId); drawId = requestAnimationFrame(draw);
+  for (const ev of ["resize", "pause", "waiting", "stalled"]) video.addEventListener(ev, () => { DIAG.ev[ev] = (DIAG.ev[ev] || 0) + 1; DIAG.last = ev; });
+  // the camera paused by the phone (back in the app…): play again
   clearInterval(fitTimer); fitTimer = setInterval(() => { const v = $("#scanvid"); if (v?.paused && stream) v.play().catch(() => {}); }, 800);
   const track = stream.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
   if (caps.focusMode?.includes("continuous")) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
   if (caps.torch) { const b = $("#scantorch"); b.hidden = false; let on = false; b.onclick = () => { on = !on; track.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); b.classList.toggle("on", on); }; }
+  startDiag(track);
   state("Chargement de la lecture…");
   prepare(candidateSets());
   startLoop();
@@ -199,7 +209,9 @@ function startPictureLoop() {
       if (sets.length && video?.videoWidth) {
         const { matchFrame } = await import("../scan/imgmatch.js");
         const { frameInVideo } = await import("../scan/ocr.js");
+        const p0 = performance.now();
         const m = matchFrame(video, frameInVideo(video, $("#scanframe")), sets);
+        DIAG.pic = Math.round(performance.now() - p0);
         if (DEBUG && m) console.log("[scan] picture:", m.id, m.d.toFixed(3), "gap", m.gap.toFixed(3));
         // reflections of a shiny card are left out of the comparison (imgmatch), so a slightly looser rule is safe
         // (a reverse is often recognised by its artwork only: closer scores, so a second rule for those)
@@ -293,6 +305,7 @@ function startLoop() {
         const { readFrame, frameInVideo } = await import("../scan/ocr.js");
         const t0 = performance.now();
         const texts = await readFrame(video, frameInVideo(video, $("#scanframe")));
+        DIAG.ocr = Math.round(performance.now() - t0);
         const sets = scanSets();
         // each clean-up is one reading; a card is sure when two readings agree (the same frame read two ways, or two frames)
         let sure = null, guesses = [];
@@ -314,7 +327,7 @@ function startLoop() {
       }
       busy = false;
     }
-    if (!paused) timer = setTimeout(tick, 40);
+    if (!paused) timer = setTimeout(tick, 60);
   };
   tick();
 }
