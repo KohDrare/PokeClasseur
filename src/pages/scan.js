@@ -17,14 +17,14 @@ import { S } from "../state/shared.js";
 import { symHTML } from "../features/rarity.js";
 
 let stream = null, timer = null, busy = false, paused = false, added = 0, itimer = null;
-let fitTimer = null, drawId = 0;
+let fitTimer = null, drawId = 0, watchId = 0;
 const ocrSets = new Map();   // extensions the text reader has seen (code read on the card) → when
 const DEBUG = (() => { try { return localStorage.getItem("pc-scandebug") === "1"; } catch { return false; } })();
 
 /* called by the router on every page change */
 export function stopScanner() {
   clearTimeout(timer); timer = null; clearTimeout(itimer); itimer = null; paused = true;
-  clearInterval(fitTimer); fitTimer = null; cancelAnimationFrame(drawId); drawId = 0;
+  clearInterval(fitTimer); fitTimer = null; cancelAnimationFrame(drawId); drawId = 0; cancelAnimationFrame(watchId); watchId = 0;
   if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
 }
 
@@ -108,17 +108,34 @@ export async function renderScan() {
     }
     drawId = requestAnimationFrame(draw);
   };
+  let lastFix = 0;
   const cover = () => {
     const v = $("#scanvid"); if (!v || !stream) return;
-    coverUntil = performance.now() + 1000;
+    const now = performance.now();
+    coverUntil = now + 600;                       // kept while the video still looks wrong (the watcher calls again)
     if (!drawId) { can.hidden = false; draw(); }
-    requestAnimationFrame(() => { v.style.display = "none"; void v.offsetHeight; v.style.display = ""; v.play().catch(() => {}); });
+    if (now - lastFix > 1000) {                   // put Safari's video back in place, at most once a second
+      lastFix = now;
+      requestAnimationFrame(() => { v.style.display = "none"; void v.offsetHeight; v.style.display = ""; v.play().catch(() => {}); });
+    }
   };
-  video.addEventListener("resize", cover);
-  const onVis = () => { if (document.visibilityState === "visible" && location.hash.startsWith("#/scan")) cover(); };
+  /* watched on every screen refresh: paused, frozen (no new picture), not filling the frame → covered at once */
+  let lastT = -1, lastMove = performance.now();
+  const watch = () => {
+    const v = $("#scanvid");
+    if (!v || !stream) { watchId = 0; return; }
+    const now = performance.now();
+    if (v.currentTime !== lastT) { lastT = v.currentTime; lastMove = now; }
+    const b = v.parentElement.getBoundingClientRect(), r = v.getBoundingClientRect();
+    if (v.paused || v.readyState < 2 || now - lastMove > 250 || Math.abs(r.width - b.width) > 2 || Math.abs(r.height - b.height) > 2) cover();
+    watchId = requestAnimationFrame(watch);
+  };
+  for (const ev of ["resize", "pause", "waiting", "stalled", "suspend", "emptied"]) video.addEventListener(ev, cover);
+  const onVis = () => { if (document.visibilityState === "visible" && location.hash.startsWith("#/scan")) { lastMove = performance.now(); cover(); } };
   document.removeEventListener("visibilitychange", window.__pcScanVis || (() => {}));
   window.__pcScanVis = onVis; document.addEventListener("visibilitychange", onVis);
-  clearInterval(fitTimer); fitTimer = setInterval(() => { const v = $("#scanvid"); if (v?.paused && stream) { cover(); } }, 800);
+  cancelAnimationFrame(watchId); watchId = requestAnimationFrame(watch);
+  clearInterval(fitTimer); fitTimer = setInterval(() => { const v = $("#scanvid"); if (v?.paused && stream) v.play().catch(() => {}); }, 800);
   const track = stream.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
   if (caps.focusMode?.includes("continuous")) track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
   if (caps.torch) { const b = $("#scantorch"); b.hidden = false; let on = false; b.onclick = () => { on = !on; track.applyConstraints({ advanced: [{ torch: on }] }).catch(() => {}); b.classList.toggle("on", on); }; }
